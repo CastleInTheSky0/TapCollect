@@ -111,7 +111,7 @@ const emit = defineEmits<{
         采集时会直接读取每个列表项的 {{ task.detail.linkAttribute || 'href' }} 地址。
       </span>
     </div>
-    <div v-if="!isClickDetail" class="host-rule">
+    <div class="host-rule">
       <LinkIcon />
       <span>站内判断</span>
       <strong>只比较完整 hostname</strong>
@@ -192,8 +192,8 @@ const emit = defineEmits<{
       <t-alert theme="info" message="请在第 5 步“资源处理”开启“下载资源”。附件保存位置和回填地址统一使用“资源存放根目录”及“输出内容中的资源访问前缀”。" />
     </div>
   </div>
-  <div v-if="task.detail.enabled && !isClickDetail" class="scope-note">
-    <strong>未采集的外链记录仍会输出</strong>
-    <span>详情页字段为空；可把“外链 URL”来源映射到模板中的任意一个字段。</span>
+  <div v-if="task.detail.enabled" class="scope-note">
+    <strong>{{ isClickDetail ? '站内链接点击采集，站外链接只记录地址' : '未采集的外链记录仍会输出' }}</strong>
+    <span>在“模板映射”中将 href 等字段设为“外链 URL”。外链的详情页字段为空，设为必填会跳过该条记录。</span>
   </div>
 </template>

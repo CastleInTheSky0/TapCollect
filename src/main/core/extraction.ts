@@ -267,6 +267,20 @@ const extractDetailHref = (item: Element, task: TaskConfig): string => {
   return ''
 }
 
+const clickTargetHref = (item: Element, task: TaskConfig): string => {
+  const { selectorType, selector } = task.detail.link
+  try {
+    // 只看实际点击目标及包裹它的链接，不能误取同一行里的其他链接。
+    const target = selectNodes(item, selectorType, selector).find(
+      (node): node is Element => node.nodeType === node.ELEMENT_NODE
+    )
+    return target?.closest('a[href], area[href]')?.getAttribute('href') ?? ''
+  } catch {
+    // 快照解析器不支持的选择器交给真实页面判断，不能中断整页。
+    return ''
+  }
+}
+
 const initialValues = (task: TaskConfig): Record<string, string> => {
   const values: Record<string, string> = {}
   for (const field of taskOutputFields(task)) values[field.path] = ''
@@ -338,10 +352,13 @@ export const extractListPage = (
     let detailRequestUrl = ''
     let detailUrl = ''
     let externalUrl = ''
-    if (task.detail.enabled && task.detail.navigationMode === 'link') {
-      const href = extractDetailHref(item, task)
+    if (task.detail.enabled) {
+      const click = task.detail.navigationMode === 'click'
+      const href = click ? clickTargetHref(item, task) : extractDetailHref(item, task)
       const resolved = resolveHttpUrl(href, baseUrl)
-      if (resolved) {
+      if (click) {
+        if (resolved && !hasSameHostname(pageUrl, resolved)) externalUrl = resolved
+      } else if (resolved) {
         if (allowedDetailHostname(scope, resolved)) {
           detailRequestUrl = resolved
           detailUrl = resolved

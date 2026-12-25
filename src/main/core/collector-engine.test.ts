@@ -1009,6 +1009,61 @@ describe('CollectorEngine', () => {
     expect(output.indexOf('正文1')).toBeLessThan(output.indexOf('正文2'))
   })
 
+  it('keeps direct and script external links alongside rendered details without clicking known outside targets', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'collector-mixed-click-'))
+    temporaryDirectories.push(root)
+    const task = createListOnlyTask('mixed-click', root)
+    task.listPageRules = ['https://example.com/list']
+    task.detail.enabled = true
+    task.detail.navigationMode = 'click'
+    task.detail.link.selector = '.title'
+    task.xml = configureXmlRecord(
+      '<book><article><title/><href><![CDATA[]]></href><text/></article></book>', 'template.xml', '/book/article'
+    )
+    const [title, href, body] = task.xml.mappings
+    Object.assign(title!, { mode: 'page', pageSource: 'list', selector: '.title' })
+    href!.mode = 'external-url'
+    Object.assign(body!, { mode: 'page', pageSource: 'detail', selector: '#content' })
+    const outside = 'https://profiles.example.com/person?name=a&lang=zh#bio'
+    const redirected = 'https://other.example.org/teacher'
+    const internal = 'https://example.com/news#1'
+    const link = '<div class="item"><a class="title" href="//profiles.example.com/person?name=a&amp;lang=zh#bio">甲</a></div>'
+    const list = {
+      url: task.listPageRules[0]!, itemCount: 4, signature: 'mixed',
+      html: link + '<div class="item"><a class="title" href="/news#1">乙</a></div>' +
+        '<div class="item"><button class="title">丙</button></div>' + link
+    }
+    const openDetail = vi.fn(async (index: number) => index === 2
+      ? { externalUrl: redirected }
+      : { url: internal, html: '<article id="content">动态正文</article>', signature: '', itemCount: 0 })
+    const returnToList = vi.fn(async () => list)
+    const fetcher = vi.fn<typeof fetch>()
+    const engine = new CollectorEngine(new TaskStore(root), new HttpClient(fetcher), {
+      create: async () => ({
+        current: async () => list, openDetail, returnToList, close: async () => undefined,
+        advance: async () => ({ kind: 'end', reason: '没有下一页' })
+      })
+    })
+    expect(await engine.getDetailSamples(task)).toEqual([internal])
+    const preview = await engine.testTask(task)
+    expect(preview.rows).toEqual([
+      { title: '甲', href: outside, text: '' },
+      { title: '乙', href: '', text: '动态正文' },
+      { title: '丙', href: redirected, text: '' }
+    ])
+    expect(preview.records.map(r => r.detailUrl)).toEqual(['', internal, ''])
+    const result = await engine.run(task, null, new CollectorRunControl(), { progress: vi.fn(), log: vi.fn() })
+    expect(result.counters).toMatchObject({ succeeded: 3, duplicated: 1, skipped: 0, failed: 0 })
+    expect(await readOutputXml(result.outputFiles[0]!, 'utf-8')).toBe(preview.xmlPreview)
+    expect(openDetail.mock.calls.flat()).toEqual([1, 2, 1, 2, 1, 2])
+    expect(returnToList).toHaveBeenCalledTimes(6)
+    expect(fetcher).not.toHaveBeenCalled()
+    body!.required = true
+    const required = await engine.testTask(task)
+    expect(required.rows).toEqual([preview.rows[1]])
+    expect(required.failures.map(f => f.detailUrl)).toEqual([outside, redirected])
+  })
+
   it('counts the initial dynamic page in the maximum page limit', async () => {
     const root = await mkdtemp(join(tmpdir(), 'collector-dynamic-limit-'))
     temporaryDirectories.push(root)

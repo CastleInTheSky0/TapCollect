@@ -11,6 +11,7 @@ import {
   type DynamicDetailDomActionResult,
   type DynamicDetailLocator,
   type DynamicDetailRenderState,
+  type DynamicDetailResult,
   type DynamicDomActionResult,
   type DynamicPageAdvance,
   type DynamicPageProvider,
@@ -63,6 +64,7 @@ class ElectronDynamicPageSession implements DynamicPageSession {
   private closing: Promise<void> | null = null
   private detailView: WebContentsView | null = null
   private detailClickActive = false
+  private externalDetailUrl = ''
   private detailNavigationError: Error | null = null
   private readonly signal: AbortSignal | undefined
   private readonly detailLocators: DynamicDetailLocator[]
@@ -112,11 +114,14 @@ class ElectronDynamicPageSession implements DynamicPageSession {
   }
 
   handleDetailWindowOpen(details: Electron.HandlerDetails): void {
-    if (!this.detailClickActive || this.detailView) return
+    if (!this.detailClickActive || this.detailView || this.externalDetailUrl || this.detailNavigationError) return
     try {
       this.assertAlive()
-      if (!this.permitsUrl(details.url)) throw new Error('详情新窗口地址不在允许的站点或访问配置来源内')
       if (details.postBody) throw new Error('点击式详情不支持通过新窗口提交表单')
+      if (!this.permitsUrl(details.url)) {
+        if (this.captureExternalDetail(details.url)) return
+        throw new Error('详情新窗口地址不在允许的站点或访问配置来源内')
+      }
       const detailView = this.createDetailView()
       this.detailView = detailView
       void detailView.webContents.loadURL(details.url, { httpReferrer: details.referrer }).catch((error: unknown) => {
@@ -254,7 +259,7 @@ class ElectronDynamicPageSession implements DynamicPageSession {
     }
   }
 
-  async openDetail(itemIndex: number): Promise<DynamicPageSnapshot> {
+  async openDetail(itemIndex: number): Promise<DynamicDetailResult> {
     this.assertAlive()
     const listSnapshot = this.latestSnapshot ?? (await this.current())
     const before = await this.readDetailRenderState()
@@ -264,6 +269,7 @@ class ElectronDynamicPageSession implements DynamicPageSession {
     let stableSince = Date.now()
     let latestDetail: DynamicPageSnapshot | null = null
     this.detailNavigationError = null
+    this.externalDetailUrl = ''
     this.detailClickActive = true
     try {
       const action = await this.executeDetailClick(itemIndex)
@@ -271,6 +277,7 @@ class ElectronDynamicPageSession implements DynamicPageSession {
       while (Date.now() < deadline) {
         await wait(POLL_INTERVAL_MS)
         this.assertAlive()
+        if (this.externalDetailUrl) return { externalUrl: this.externalDetailUrl }
         if (this.detailNavigationError) throw this.detailNavigationError
         if (this.blockedNavigation) this.assertAllowedPage()
         try {
@@ -297,6 +304,7 @@ class ElectronDynamicPageSession implements DynamicPageSession {
       }
       // Optional/missing fields retain their normal extraction semantics at the
       // bounded deadline; a selector existing with an empty value is not ready.
+      if (this.externalDetailUrl) return { externalUrl: this.externalDetailUrl }
       if (latestDetail) return latestDetail
       throw new Error(`点击后页面在 ${this.task.request.timeoutSeconds} 秒内没有进入详情`)
     } finally {
@@ -461,8 +469,21 @@ class ElectronDynamicPageSession implements DynamicPageSession {
     }
   }
 
+  private captureExternalDetail(value: string): boolean {
+    if (!this.detailClickActive) return false
+    try {
+      const url = validateHttpUrl(value)
+      // 同主机但不符合访问配置来源的地址仍须报错，不能当成外链。
+      if (url.hostname === this.allowedHostname || url.username || url.password) return false
+      this.externalDetailUrl ||= url.href
+      return true
+    } catch {
+      return false
+    }
+  }
+
   markBlockedNavigation(url: string): void {
-    this.blockedNavigation = url
+    if (!this.captureExternalDetail(url)) this.blockedNavigation = url
   }
 }
 
@@ -563,10 +584,11 @@ export class ElectronDynamicPageProvider implements DynamicPageProvider {
     if (!profile && (this.access || usesRenderedTemplate)) {
       view.webContents.session.webRequest.onHeadersReceived((details, callback) => { callback({}); onResponse(details) })
     }
-    const guardNavigation = (event: Electron.Event, url: string): void => {
-      if (permitsUrl(url)) return
+    const guardNavigation = (event: Electron.Event<{ url: string; isMainFrame: boolean }>): void => {
+      if (permitsUrl(event.url)) return
       event.preventDefault()
-      session.markBlockedNavigation(url)
+      // 内嵌页面的重定向不能替代当前文章的详情地址。
+      if (event.isMainFrame) session.markBlockedNavigation(event.url)
     }
     const configureView = (target: WebContentsView): void => {
       target.setBackgroundColor('#ffffff')
@@ -600,7 +622,10 @@ export class ElectronDynamicPageProvider implements DynamicPageProvider {
           if (result.kind === 'page') inspect(result.snapshot)
           return result
         }),
-        openDetail: (index) => scheduled(async () => inspect(await session.openDetail(index))),
+        openDetail: (index) => scheduled(async () => {
+          const detail = await session.openDetail(index)
+          return 'externalUrl' in detail ? detail : inspect(detail)
+        }),
         returnToList: () => scheduled(async () => inspect(await session.returnToList())),
         close: () => session.close()
       }

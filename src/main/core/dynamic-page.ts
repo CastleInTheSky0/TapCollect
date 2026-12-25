@@ -20,10 +20,12 @@ export type DynamicPageAdvance =
   | { kind: 'page'; snapshot: DynamicPageSnapshot }
   | { kind: 'end'; reason: string }
 
+export type DynamicDetailResult = DynamicPageSnapshot | { externalUrl: string }
+
 export interface DynamicPageSession {
   current: () => Promise<DynamicPageSnapshot>
   advance: () => Promise<DynamicPageAdvance>
-  openDetail: (itemIndex: number) => Promise<DynamicPageSnapshot>
+  openDetail: (itemIndex: number) => Promise<DynamicDetailResult>
   returnToList: () => Promise<DynamicPageSnapshot>
   close: () => Promise<void>
 }

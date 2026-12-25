@@ -248,10 +248,10 @@ export class CollectorEngine {
         const list = await session.current()
         const page = extractListPage(task, list.html, list.url, 1, 0)
         const urls: string[] = []
-        for (const candidate of page.candidates.slice(0, Math.max(1, limit))) {
+        for (const candidate of page.candidates.filter(item => !item.externalUrl).slice(0, Math.max(1, limit))) {
           try {
             const detail = await session.openDetail(candidate.itemIndex - 1)
-            if (detail.url && detail.url !== list.url) urls.push(detail.url)
+            if (!('externalUrl' in detail) && detail.url && detail.url !== list.url) urls.push(detail.url)
           } catch (error) {
             if (isAccessInterruption(error)) throw error
             // Continue until a valid clickable detail sample is found.
@@ -316,9 +316,7 @@ export class CollectorEngine {
           failures.push(...missingFailures(candidate, 'list-field', missingListFields))
           continue
         }
-        const outcome = clickSession
-          ? await this.processClickCandidate(task, candidate, clickSession, null)
-          : await this.processCandidate(task, candidate, null)
+        const outcome = await this.processCandidate(task, candidate, null, clickSession)
         failures.push(...outcome.failures)
         for (const [path, count] of Object.entries(outcome.matchCounts)) {
           const counts = matchCounts[path] ?? []
@@ -648,12 +646,10 @@ export class CollectorEngine {
             'info',
             `${candidate.externalUrl ? '正在记录站外链接' : task.detail.enabled ? '正在采集详情' : '正在处理'}：${describeCandidate(candidate)}`
           )
-          if (task.detail.enabled && (candidate.detailRequestUrl || clickDetailSession)) {
+          if (task.detail.enabled && !candidate.externalUrl && (candidate.detailRequestUrl || clickDetailSession)) {
             await delay(this.httpClient.usesAccessPolicy ? 0 : task.request.delayMs)
           }
-          return clickDetailSession
-            ? this.processClickCandidate(task, candidate, clickDetailSession, control)
-            : this.processCandidate(task, candidate, control)
+          return this.processCandidate(task, candidate, control, clickDetailSession)
         }
       )
 
@@ -1048,7 +1044,8 @@ export class CollectorEngine {
   private async processCandidate(
     task: TaskConfig,
     candidate: ListCandidate,
-    control: CollectorRunControl | null
+    control: CollectorRunControl | null,
+    clickSession: DynamicPageSession | null
   ): Promise<CandidateOutcome> {
     if (control?.isCancelled()) {
       return { record: null, failures: [], counter: 'skipped', matchCounts: {} }
@@ -1056,6 +1053,7 @@ export class CollectorEngine {
     if (!task.detail.enabled || candidate.externalUrl) {
       return this.finalizeRecord(task, candidate, candidateToRecord(candidate), {})
     }
+    if (clickSession) return this.processClickCandidate(task, candidate, clickSession)
     if (!candidate.detailRequestUrl) {
       return {
         record: null,
@@ -1067,14 +1065,10 @@ export class CollectorEngine {
     try {
       const attachmentsEnabled = isDetailAttachmentEnabled(task)
       const scope = detailHostScope(task.detail, candidate.listUrl)
-      const asExternal = (externalUrl: string): CandidateOutcome => {
-        const external = { ...candidate, detailRequestUrl: '', detailUrl: '', externalUrl }
-        return this.finalizeRecord(task, external, candidateToRecord(external), {})
-      }
       const foreign = !hasSameHostname(candidate.listUrl, candidate.detailRequestUrl)
       const directKind = attachmentsEnabled || foreign ? detailAttachmentKind(candidate.detailRequestUrl) : null
       if (directKind) {
-        if (foreign) return asExternal(candidate.detailRequestUrl)
+        if (foreign) return this.externalRecord(task, candidate, candidate.detailRequestUrl)
         return this.finalizeRecord(task, candidate,
           createDetailAttachmentRecord(task, candidate, candidate.detailRequestUrl, directKind), {})
       }
@@ -1083,12 +1077,12 @@ export class CollectorEngine {
         : await this.httpClient.fetchHtml(candidate.detailRequestUrl, task.request, scope.listHostname)
       if (response.kind === 'attachment') {
         if (!attachmentsEnabled || !hasSameHostname(candidate.listUrl, response.finalUrl)) {
-          return asExternal(response.finalUrl)
+          return this.externalRecord(task, candidate, response.finalUrl)
         }
         return this.finalizeRecord(task, candidate,
           createDetailAttachmentRecord(task, candidate, response.finalUrl, response.resourceKind), {})
       }
-      if (response.kind === 'external-redirect') return asExternal(response.finalUrl)
+      if (response.kind === 'external-redirect') return this.externalRecord(task, candidate, response.finalUrl)
       if (response.kind === 'not-found') {
         return {
           record: null,
@@ -1105,25 +1099,7 @@ export class CollectorEngine {
           matchCounts: {}
         }
       }
-      const extracted = extractDetailPage(task, candidate, response.html, response.finalUrl)
-      if (extracted.missingFields.length > 0) {
-        return {
-          record: null,
-          failures: [
-            ...extracted.warnings,
-            ...missingFailures(candidate, 'detail-field', extracted.missingFields)
-          ],
-          counter: 'skipped',
-          matchCounts: extracted.matchCounts
-        }
-      }
-      return this.finalizeRecord(
-        task,
-        candidate,
-        extracted.record,
-        extracted.matchCounts,
-        extracted.warnings
-      )
+      return this.detailRecord(task, candidate, response.html, response.finalUrl)
     } catch (error) {
       if (isAccessInterruption(error)) throw error
       const retries = error instanceof HttpRequestError ? error.retries : 0
@@ -1145,41 +1121,40 @@ export class CollectorEngine {
     }
   }
 
+  private externalRecord(task: TaskConfig, candidate: ListCandidate, externalUrl: string): CandidateOutcome {
+    const external = { ...candidate, detailRequestUrl: '', detailUrl: '', externalUrl }
+    return this.finalizeRecord(task, external, candidateToRecord(external), {})
+  }
+
+  private detailRecord(task: TaskConfig, candidate: ListCandidate, html: string, url: string): CandidateOutcome {
+    const extracted = extractDetailPage(task, candidate, html, url)
+    if (extracted.missingFields.length > 0) {
+      return {
+        record: null,
+        failures: [
+          ...extracted.warnings,
+          ...missingFailures(candidate, 'detail-field', extracted.missingFields)
+        ],
+        counter: 'skipped',
+        matchCounts: extracted.matchCounts
+      }
+    }
+    return this.finalizeRecord(task, candidate, extracted.record, extracted.matchCounts, extracted.warnings)
+  }
+
   private async processClickCandidate(
     task: TaskConfig,
     candidate: ListCandidate,
-    session: DynamicPageSession,
-    control: CollectorRunControl | null
+    session: DynamicPageSession
   ): Promise<CandidateOutcome> {
-    if (control?.isCancelled()) {
-      return { record: null, failures: [], counter: 'skipped', matchCounts: {} }
-    }
-
     let detailOpened = false
     let outcome: CandidateOutcome
     try {
       const detail = await session.openDetail(candidate.itemIndex - 1)
       detailOpened = true
-      const extracted = extractDetailPage(task, candidate, detail.html, detail.url)
-      if (extracted.missingFields.length > 0) {
-        outcome = {
-          record: null,
-          failures: [
-            ...extracted.warnings,
-            ...missingFailures(candidate, 'detail-field', extracted.missingFields)
-          ],
-          counter: 'skipped',
-          matchCounts: extracted.matchCounts
-        }
-      } else {
-        outcome = this.finalizeRecord(
-          task,
-          candidate,
-          extracted.record,
-          extracted.matchCounts,
-          extracted.warnings
-        )
-      }
+      outcome = 'externalUrl' in detail
+        ? this.externalRecord(task, candidate, detail.externalUrl)
+        : this.detailRecord(task, candidate, detail.html, detail.url)
     } catch (error) {
       if (isAccessInterruption(error)) throw error
       outcome = {

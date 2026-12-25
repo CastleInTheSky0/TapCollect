@@ -12,6 +12,12 @@ const listen = (server: Server): Promise<string> => new Promise(resolve => {
   server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${(server.address() as AddressInfo).port}`))
 })
 
+const openInternal = async (session: DynamicPageSession, index: number) => {
+  const detail = await session.openDetail(index)
+  assert(!('externalUrl' in detail), '应打开站内详情')
+  return detail
+}
+
 /** Exercise real popup denial/transfer, late DOM values and live list state. */
 export const verifyDynamicDetails = async (
   window: BrowserWindow,
@@ -20,6 +26,7 @@ export const verifyDynamicDetails = async (
   let foreignRequests = 0
   const foreign = createServer((_request, response) => { foreignRequests += 1; response.end('foreign') })
   const foreignOrigin = await listen(foreign)
+  const externalUrl = foreignOrigin.replace('127.0.0.1', 'localhost') + '/profile?id=7'
   const seenCookies: string[] = []
   let unexpectedRequests = 0
   const server = createServer((request, response) => {
@@ -48,6 +55,7 @@ export const verifyDynamicDetails = async (
       seenCookies.push(request.headers.cookie ?? '')
       const id = JSON.stringify(url.searchParams.get('id'))
       response.end(`<!doctype html><h1 id="title"></h1><article id="body"></article>
+        ${url.searchParams.get('id') === 'after' ? '<iframe src="/redirect"></iframe>' : ''}
         <img src="/slow"><script>
         setTimeout(() => document.querySelector('#title').textContent = '标题 ' + ${id}, 100);
         fetch('/data?id=' + ${id}).then(r => r.text()).then(text => document.querySelector('#body').textContent = text);
@@ -57,6 +65,20 @@ export const verifyDynamicDetails = async (
     if (url.pathname === '/blocked') {
       const target = JSON.stringify(url.searchParams.get('target') ?? foreignOrigin)
       response.end(`<!doctype html><div class="item"><button onclick='window.open(${target})'>打开</button></div>`)
+      return
+    }
+    if (url.pathname === '/redirect') {
+      response.writeHead(302, { Location: externalUrl })
+      response.end()
+      return
+    }
+    if (url.pathname === '/mixed') {
+      response.end(`<!doctype html>
+        <div class="item"><button onclick="window.open('${externalUrl}')">弹窗</button></div>
+        <div class="item"><button onclick="location.href='${externalUrl}'">跳转</button></div>
+        <div class="item"><a href="/redirect">重定向</a></div>
+        <div class="item"><a href="/redirect" target="_blank">新窗口重定向</a></div>
+        <div class="item"><a href="/detail?id=after">站内</a></div>`)
       return
     }
     if (url.pathname === '/spa') {
@@ -112,7 +134,7 @@ export const verifyDynamicDetails = async (
     if (advanced.kind !== 'page') throw new Error('动态列表未进入第二页')
     for (const index of [0, 1]) {
       const started = Date.now()
-      const detail = await session.openDetail(index)
+      const detail = await openInternal(session, index)
       assert(detail.url.endsWith(`id=2-${index + 1}`))
       assert(detail.html.includes(`标题 2-${index + 1}`))
       assert(detail.html.includes(`正文 2-${index + 1}`))
@@ -128,13 +150,13 @@ export const verifyDynamicDetails = async (
 
     // Same-view hash navigation still waits for late fields and returns normally.
     session = await new ElectronDynamicPageProvider(window).create(task, `${origin}/spa`)
-    const spa = await session.openDetail(0)
+    const spa = await openInternal(session, 0)
     assert(spa.url.endsWith('#detail') && spa.html.includes('路由正文'))
     assert.equal((await session.returnToList()).url, `${origin}/spa`)
     await session.close()
 
     session = await new ElectronDynamicPageProvider(window).create(task, `${origin}/list?self=1`)
-    assert((await session.openDetail(0)).html.includes('正文 1-1'))
+    assert((await openInternal(session, 0)).html.includes('正文 1-1'))
     assert.equal((await session.returnToList()).url, `${origin}/list?self=1`)
     await session.close()
 
@@ -158,10 +180,19 @@ export const verifyDynamicDetails = async (
     optionalTask.request.timeoutSeconds = 1
     optionalTask.xml!.mappings[1]!.selector = '.optional-missing'
     session = await new ElectronDynamicPageProvider(window).create(optionalTask)
-    assert((await session.openDetail(0)).html.includes('标题 1-1'))
+    assert((await openInternal(session, 0)).html.includes('标题 1-1'))
     await session.close()
 
-    for (const target of [origin.replace('127.0.0.1', 'localhost') + '/forbidden', 'about:blank']) {
+    session = await new ElectronDynamicPageProvider(window).create(task, `${origin}/mixed`)
+    for (const index of [0, 1, 2, 3]) {
+      assert.deepEqual(await session.openDetail(index), { externalUrl }, `外链第 ${index + 1} 条`)
+      assert.equal((await session.returnToList()).itemCount, 5)
+    }
+    assert((await openInternal(session, 4)).html.includes('正文 after'))
+    assert.equal(foreignRequests, 0, '站外详情不应发出请求')
+    await session.close()
+
+    for (const target of ['about:blank', 'data:text/plain,hello']) {
       session = await new ElectronDynamicPageProvider(window).create(task, `${origin}/blocked?target=${encodeURIComponent(target)}`)
       await assert.rejects(session.openDetail(0), /允许的站点|访问配置/)
       assert.equal((await session.returnToList()).itemCount, 1)
@@ -174,7 +205,7 @@ export const verifyDynamicDetails = async (
     profileId = profile.id
     task.accessProfileId = profileId
     session = await new ElectronDynamicPageProvider(window, undefined, profiles).create(task)
-    assert((await session.openDetail(0)).html.includes('正文 1-1'))
+    assert((await openInternal(session, 0)).html.includes('正文 1-1'))
     await session.close()
     session = await new ElectronDynamicPageProvider(window, undefined, profiles).create(task, `${origin}/blocked?target=${encodeURIComponent(foreignOrigin)}`)
     await assert.rejects(session.openDetail(0), /允许的站点|访问配置/)

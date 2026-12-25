@@ -532,6 +532,28 @@ describe('page extraction', () => {
     expect(candidateToRecord(candidate).detailUrl).toBe('')
   })
 
+  it('classifies only the clicked link, even for nested targets and a dormant link-mode allowlist', () => {
+    const task = createTask('click-external')
+    task.listUrl = 'https://www.example.com/list'
+    task.listItem.selector = '.item'
+    task.detail.navigationMode = 'click'
+    task.detail.link = { selectorType: 'xpath', selector: './/span' }
+    task.detail.linkAttribute = 'data-url'
+    task.detail.allowedExternalHosts = 'profiles.example.com'
+    task.xml = template()
+    const { candidates } = extractListPage(task,
+      '<base href="https://profiles.example.com/dir/">' +
+      '<a class="item" href="../user?id=7&amp;lang=zh#bio"><span>外链</span></a>' +
+      '<div class="item"><a href="//other.example.com">无关</a><button><span>事件</span></button></div>' +
+      '<a class="item" href="https://www.example.com/detail"><span>站内</span></a>' +
+      '<a class="item" href="javascript:void(0)"><span>脚本</span></a>',
+      task.listUrl, 1, 0)
+    expect(candidates.map(item => item.externalUrl)).toEqual([
+      'https://profiles.example.com/user?id=7&lang=zh#bio', '', '', ''
+    ])
+    expect(candidates.every(item => !item.detailUrl && !item.detailRequestUrl)).toBe(true)
+  })
+
   it('keeps click-navigation candidates even when list items have no href', () => {
     const task = createTask('click-detail-task')
     task.listUrl = 'https://www.example.com/list'
